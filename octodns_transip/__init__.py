@@ -18,6 +18,12 @@ from octodns.record import Record
 # TODO: remove __VERSION__ with the next major version release
 __version__ = __VERSION__ = '1.0.1'
 
+# Record.managed_by and the record argument to supports_warn_or_except
+# both arrived after octoDNS 1.23.0. This flag and the helpers that use
+# it can be removed once octodns>1.23.0 is this provider's minimum
+# required version.
+_HAS_MANAGED_BY = hasattr(Record, 'managed_by')
+
 DNSEntry = namedtuple('DNSEntry', ('name', 'expire', 'type', 'content'))
 
 
@@ -105,6 +111,9 @@ class TransipProvider(BaseProvider):
             raise TransipConfigException(
                 'Missing `key` or `key_file` parameter in config'
             )
+
+    def _manages(self, record):
+        return record.managed_by(self.id) if _HAS_MANAGED_BY else True
 
     def populate(self, zone, target=False, lenient=False):
         '''
@@ -232,8 +241,9 @@ class TransipProvider(BaseProvider):
                 # Check values for FQDN, IP's are not supported
                 values = record.values
 
+                manages = self._manages(record)
                 for value in values:
-                    if is_ipaddress(value.strip(".")):
+                    if manages and is_ipaddress(value.strip(".")):
                         msg = f'ip address not supported for root NS value for {record.fqdn}'
                         raise SupportsException(f'{self.id}: {msg}')
 
@@ -247,7 +257,12 @@ class TransipProvider(BaseProvider):
                     # Not using self.supports_warn_or_except(msg, fallback)
                     # because strict_mode shouldn't be disabled just for an ignored value
                     # so always return a warning even in strict_mode
-                    self.log.warning('%s; %s', msg, fallback)
+                    if manages:
+                        self.log.warning('%s; %s', msg, fallback)
+                    else:
+                        self.log.debug(
+                            '%s; %s, not managed by this target', msg, fallback
+                        )
                     desired.add_record(updated_record, replace=True)
 
         return super()._process_desired_zone(desired)
@@ -292,6 +307,7 @@ class TransipProvider(BaseProvider):
                         )
                     )
 
+        existing = {r: r for r in plan.existing.records}
         records = []
         for record in plan.desired.records:
             if record._type in self.SUPPORTS:
@@ -301,6 +317,13 @@ class TransipProvider(BaseProvider):
                     continue
                 if name == '':
                     name = self.ROOT_RECORD
+
+                if not self._manages(record):
+                    # The replace covers the whole zone, so send back what's
+                    # live to avoid changing or deleting it
+                    record = existing.get(record)
+                    if record is None:
+                        continue
 
                 records.extend(_entries_for(name, record))
 
