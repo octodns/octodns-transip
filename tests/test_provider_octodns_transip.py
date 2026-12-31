@@ -8,6 +8,7 @@ from os.path import dirname, join
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+from octodns.processor.base import BaseProcessor
 from octodns.provider.yaml import YamlProvider
 from octodns.record import Record
 from octodns.zone import Zone
@@ -898,6 +899,83 @@ class TestTransipProviderUnmanaged(TestCase):
             expected.append((f"live{i}", "A", 900, "5.5.5.5"))
             expected.append((f"live{i}", "A", 900, "6.6.6.6"))
         self.assertEqual(sorted(expected), self._sent(domain))
+
+    # name, type, config value, and TransIP entries that octoDNS's parsing or
+    # writing would change
+    RAW = (
+        ("txt", "TXT", "other", [(300, '"v=DKIM1; k=rsa"')]),
+        (
+            "caa",
+            "CAA",
+            {"flags": 0, "tag": "issue", "value": "other.org"},
+            [(300, "0 issue letsencrypt.org")],
+        ),
+        ("cname", "CNAME", "other.tests.", [(300, "@")]),
+        ("mixed", "A", "4.4.4.4", [(60, "5.5.5.5"), (300, "6.6.6.6")]),
+        ("long", "A", "4.4.4.4", [(200000, "5.5.5.5")]),
+        ("", "A", "4.4.4.4", [(300, "5.5.5.5")]),
+        ("d\u00e9j\u00e0", "A", "4.4.4.4", [(300, "5.5.5.5")]),
+    )
+
+    @with_managed_by()
+    @patch("octodns_transip.TransIP")
+    def test_apply_unmanaged_raw(self, client_mock):
+        live = [
+            DNSEntry(name or "@", ttl, _type, content)
+            for name, _type, _, entries in self.RAW
+            for ttl, content in entries
+        ]
+        for octodns in self.UNMANAGED:
+            client_mock.reset_mock()
+            provider, domain = self._provider(client_mock, live)
+            records = [("managed", self._a("1.1.1.1"))]
+            for name, _type, value, _ in self.RAW:
+                data = {"type": _type, "ttl": 300, "value": value}
+                records.append((name, {**data, "octodns": octodns}))
+            provider.apply(provider.plan(self._zone(records)))
+            expected = [(e.name, e.type, e.expire, e.content) for e in live]
+            expected.append(("managed", "A", 300, "1.1.1.1"))
+            self.assertEqual(sorted(expected), self._sent(domain))
+
+    @with_managed_by()
+    @patch("octodns_transip.TransIP")
+    def test_apply_unmanaged_filtered_from_existing(self, client_mock):
+        class DropLive(BaseProcessor):
+            def process_target_zone(self, existing, *args, **kwargs):
+                for record in existing.records:
+                    if record.name.startswith("live"):
+                        existing.remove_record(record)
+                return existing
+
+        provider, domain = self._provider(client_mock, self._live())
+        plan = provider.plan(self._desired(), processors=[DropLive("drop")])
+        provider.apply(plan)
+        for i in range(len(self.UNMANAGED)):
+            self.assertIn((f"live{i}", "A", 900, "5.5.5.5"), self._sent(domain))
+
+    @with_managed_by()
+    @patch("octodns_transip.TransIP")
+    def test_apply_unmanaged_list_fails(self, client_mock):
+        provider, domain = self._provider(client_mock, self._live())
+        desired = self._desired()
+        desired.add_record(
+            Record.new(desired, "", self._root_ns("ns.unit.tests."))
+        )
+        plan = provider.plan(desired)
+        domain.dns.list.side_effect = TransIPHTTPError("500", 500)
+        with self.assertRaises(TransipRetrieveRecordsException):
+            provider.apply(plan)
+        # nothing was written
+        domain.nameservers.replace.assert_not_called()
+        domain.dns.replace.assert_not_called()
+
+    @with_managed_by()
+    @patch("octodns_transip.TransIP")
+    def test_apply_all_managed(self, client_mock):
+        provider, domain = self._provider(client_mock)
+        provider.apply(provider.plan(self._zone([("www", self._a("1.1.1.1"))])))
+        # only the one in populate
+        domain.dns.list.assert_called_once()
 
     @patch("octodns_transip._HAS_MANAGED_BY", False)
     @patch("octodns_transip.TransIP")

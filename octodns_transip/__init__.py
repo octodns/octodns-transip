@@ -11,6 +11,7 @@ from transip.exceptions import TransIPHTTPError
 from transip.v6.objects import DnsEntry, Nameserver
 from urllib3.util.ssl_ import is_ipaddress
 
+from octodns.idna import idna_encode
 from octodns.provider import ProviderException, SupportsException
 from octodns.provider.base import BaseProvider
 from octodns.record import Record
@@ -267,6 +268,31 @@ class TransipProvider(BaseProvider):
 
         return super()._process_desired_zone(desired)
 
+    def _live_entries(self, domain, zone):
+        '''
+        The DNS entries in TransIP, as they are, by record name and type.
+        '''
+        try:
+            entries = domain.dns.list()
+        except TransIPHTTPError as e:
+            self.log.error(
+                '_live_entries: (%s) %s ', e.response_code, e.message
+            )
+            raise TransipRetrieveRecordsException(
+                f'_apply: ({e.response_code}) failed to get dns records for '
+                f'zone: {zone.name}'
+            )
+
+        live = defaultdict(list)
+        for entry in entries:
+            name = zone.hostname_from_fqdn(entry.name)
+            if name == self.ROOT_RECORD:
+                name = ''
+            live[(idna_encode(name), entry.type)].append(
+                DNSEntry(entry.name, entry.expire, entry.type, entry.content)
+            )
+        return live
+
     def _apply(self, plan):
         desired = plan.desired
         changes = plan.changes
@@ -279,6 +305,13 @@ class TransipProvider(BaseProvider):
             raise TransipException(
                 'Unhandled error: ({}) {}'.format(e.response_code, e.message)
             )
+
+        # The replace below covers the whole zone, so unmanaged records have to
+        # be sent back. Do that with TransIP's own entries, plan.existing can
+        # lack records and has been through octoDNS's parsing.
+        live = {}
+        if not all(self._manages(r) for r in desired.records):
+            live = self._live_entries(domain, desired)
 
         for change in changes:
             record = change.record
@@ -307,7 +340,6 @@ class TransipProvider(BaseProvider):
                         )
                     )
 
-        existing = {r: r for r in plan.existing.records}
         records = []
         for record in plan.desired.records:
             if record._type in self.SUPPORTS:
@@ -319,11 +351,8 @@ class TransipProvider(BaseProvider):
                     name = self.ROOT_RECORD
 
                 if not self._manages(record):
-                    # The replace covers the whole zone, so send back what's
-                    # live to avoid changing or deleting it
-                    record = existing.get(record)
-                    if record is None:
-                        continue
+                    records.extend(live.get((record.name, record._type), []))
+                    continue
 
                 records.extend(_entries_for(name, record))
 
