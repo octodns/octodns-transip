@@ -11,12 +11,19 @@ from transip.exceptions import TransIPHTTPError
 from transip.v6.objects import DnsEntry, Nameserver
 from urllib3.util.ssl_ import is_ipaddress
 
+from octodns.idna import idna_encode
 from octodns.provider import ProviderException, SupportsException
 from octodns.provider.base import BaseProvider
 from octodns.record import Record
 
 # TODO: remove __VERSION__ with the next major version release
 __version__ = __VERSION__ = '1.0.1'
+
+# Record.managed_by and the record argument to supports_warn_or_except
+# both arrived after octoDNS 1.23.0. This flag and the helpers that use
+# it can be removed once octodns>1.23.0 is this provider's minimum
+# required version.
+_HAS_MANAGED_BY = hasattr(Record, 'managed_by')
 
 DNSEntry = namedtuple('DNSEntry', ('name', 'expire', 'type', 'content'))
 
@@ -105,6 +112,9 @@ class TransipProvider(BaseProvider):
             raise TransipConfigException(
                 'Missing `key` or `key_file` parameter in config'
             )
+
+    def _manages(self, record):
+        return record.managed_by(self.id) if _HAS_MANAGED_BY else True
 
     def populate(self, zone, target=False, lenient=False):
         '''
@@ -232,8 +242,9 @@ class TransipProvider(BaseProvider):
                 # Check values for FQDN, IP's are not supported
                 values = record.values
 
+                manages = self._manages(record)
                 for value in values:
-                    if is_ipaddress(value.strip(".")):
+                    if manages and is_ipaddress(value.strip(".")):
                         msg = f'ip address not supported for root NS value for {record.fqdn}'
                         raise SupportsException(f'{self.id}: {msg}')
 
@@ -247,10 +258,40 @@ class TransipProvider(BaseProvider):
                     # Not using self.supports_warn_or_except(msg, fallback)
                     # because strict_mode shouldn't be disabled just for an ignored value
                     # so always return a warning even in strict_mode
-                    self.log.warning('%s; %s', msg, fallback)
+                    if manages:
+                        self.log.warning('%s; %s', msg, fallback)
+                    else:
+                        self.log.debug(
+                            '%s; %s, not managed by this target', msg, fallback
+                        )
                     desired.add_record(updated_record, replace=True)
 
         return super()._process_desired_zone(desired)
+
+    def _live_entries(self, domain, zone):
+        '''
+        The DNS entries in TransIP, as they are, by record name and type.
+        '''
+        try:
+            entries = domain.dns.list()
+        except TransIPHTTPError as e:
+            self.log.error(
+                '_live_entries: (%s) %s ', e.response_code, e.message
+            )
+            raise TransipRetrieveRecordsException(
+                f'_apply: ({e.response_code}) failed to get dns records for '
+                f'zone: {zone.name}'
+            )
+
+        live = defaultdict(list)
+        for entry in entries:
+            name = zone.hostname_from_fqdn(entry.name)
+            if name == self.ROOT_RECORD:
+                name = ''
+            live[(idna_encode(name), entry.type)].append(
+                DNSEntry(entry.name, entry.expire, entry.type, entry.content)
+            )
+        return live
 
     def _apply(self, plan):
         desired = plan.desired
@@ -264,6 +305,13 @@ class TransipProvider(BaseProvider):
             raise TransipException(
                 'Unhandled error: ({}) {}'.format(e.response_code, e.message)
             )
+
+        # The replace below covers the whole zone, so unmanaged records have to
+        # be sent back. Do that with TransIP's own entries, plan.existing can
+        # lack records and has been through octoDNS's parsing.
+        live = {}
+        if not all(self._manages(r) for r in desired.records):
+            live = self._live_entries(domain, desired)
 
         for change in changes:
             record = change.record
@@ -301,6 +349,10 @@ class TransipProvider(BaseProvider):
                     continue
                 if name == '':
                     name = self.ROOT_RECORD
+
+                if not self._manages(record):
+                    records.extend(live.get((record.name, record._type), []))
+                    continue
 
                 records.extend(_entries_for(name, record))
 
